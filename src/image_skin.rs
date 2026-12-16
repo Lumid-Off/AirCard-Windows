@@ -1,10 +1,19 @@
 use std::io::Cursor;
 
 use anyhow::{Context, Result};
-use image::{DynamicImage, GenericImageView, ImageFormat, imageops::FilterType};
+use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage, imageops::FilterType};
 
 pub const CARD_WIDTH: u32 = 1_536;
 pub const CARD_HEIGHT: u32 = 969;
+
+/// Minimum brightness for a pixel to count as part of a removable border.
+const BORDER_LUMA_MIN: u8 = 235;
+/// Maximum channel spread allowed for a pixel to still read as neutral white.
+const BORDER_CHROMA_MAX: u8 = 14;
+/// Alpha at or below this is treated as a fully transparent border pixel.
+const BORDER_ALPHA_MAX: u8 = 16;
+/// Never trim more than this fraction of a single axis.
+const MAX_TRIM_FRACTION: f64 = 0.15;
 
 #[derive(Clone)]
 pub struct PreparedSkin {
@@ -16,14 +25,23 @@ pub struct PreparedSkin {
 
 impl PreparedSkin {
     pub fn from_image_with_focus(
-        image: DynamicImage,
+        mut image: DynamicImage,
         focus_x: f32,
         focus_y: f32,
     ) -> Result<Self> {
         let (source_width, source_height) = image.dimensions();
+
+        // Drop any baked-in white margin or transparent padding first, so the
+        // card face is rendered edge to edge instead of inside a frame.
+        image = trim_uniform_border(image);
+
         let cropped = crop_for_card(image, focus_x, focus_y);
         let final_image = cropped.resize_exact(CARD_WIDTH, CARD_HEIGHT, FilterType::Lanczos3);
-        let rgba = final_image.to_rgba8();
+
+        // Composite any remaining transparency onto the artwork's own edge
+        // colour. `png_to_pdf` drops the alpha channel, so without this step a
+        // transparent edge flattens to white in the PDF asset.
+        let rgba = flatten_alpha_on_edge_color(&final_image);
 
         let mut png = Vec::new();
         DynamicImage::ImageRgba8(rgba)
@@ -131,6 +149,124 @@ pub fn png_to_pdf(png_bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(pdf)
 }
 
+fn pixel_is_border(p: &Rgba<u8>) -> bool {
+    let [r, g, b, a] = p.0;
+    if a <= BORDER_ALPHA_MAX {
+        return true;
+    }
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    min >= BORDER_LUMA_MIN && max - min <= BORDER_CHROMA_MAX
+}
+
+/// Trims near-white or fully transparent rows/columns from every side.
+/// Bounded by `MAX_TRIM_FRACTION` per axis so photo edges that happen to be
+/// bright are not eaten away.
+fn trim_uniform_border(image: DynamicImage) -> DynamicImage {
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width < 8 || height < 8 {
+        return DynamicImage::ImageRgba8(rgba);
+    }
+
+    let max_x = ((width as f64 * MAX_TRIM_FRACTION) as u32).max(1);
+    let max_y = ((height as f64 * MAX_TRIM_FRACTION) as u32).max(1);
+
+    let column_is_border = |x: u32| (0..height).all(|y| pixel_is_border(rgba.get_pixel(x, y)));
+    let row_is_border = |y: u32| (0..width).all(|x| pixel_is_border(rgba.get_pixel(x, y)));
+
+    let mut left = 0;
+    while left < max_x && column_is_border(left) {
+        left += 1;
+    }
+    let mut right = 0;
+    while right < max_x && column_is_border(width - 1 - right) {
+        right += 1;
+    }
+    let mut top = 0;
+    while top < max_y && row_is_border(top) {
+        top += 1;
+    }
+    let mut bottom = 0;
+    while bottom < max_y && row_is_border(height - 1 - bottom) {
+        bottom += 1;
+    }
+
+    let new_width = width.saturating_sub(left + right).max(2);
+    let new_height = height.saturating_sub(top + bottom).max(2);
+    if new_width == width && new_height == height {
+        return DynamicImage::ImageRgba8(rgba);
+    }
+
+    image::imageops::crop_imm(&rgba, left, top, new_width, new_height)
+        .to_image()
+        .into()
+}
+
+/// Average colour of the opaque pixels on the outer ring.
+fn edge_color(rgba: &RgbaImage) -> Option<[u8; 3]> {
+    let (width, height) = rgba.dimensions();
+    let mut sum = [0u64; 3];
+    let mut count = 0u64;
+
+    let mut add = |x: u32, y: u32| {
+        let p = rgba.get_pixel(x, y);
+        if p.0[3] > 200 {
+            sum[0] += p.0[0] as u64;
+            sum[1] += p.0[1] as u64;
+            sum[2] += p.0[2] as u64;
+            count += 1;
+        }
+    };
+
+    for x in 0..width {
+        add(x, 0);
+        add(x, height - 1);
+    }
+    for y in 0..height {
+        add(0, y);
+        add(width - 1, y);
+    }
+
+    if count == 0 {
+        return None;
+    }
+
+    Some([
+        (sum[0] / count) as u8,
+        (sum[1] / count) as u8,
+        (sum[2] / count) as u8,
+    ])
+}
+
+/// Makes the image fully opaque by compositing transparency onto the edge
+/// colour, so the alpha-dropping PDF path cannot introduce white.
+fn flatten_alpha_on_edge_color(image: &DynamicImage) -> RgbaImage {
+    let mut rgba = image.to_rgba8();
+    if rgba.pixels().all(|p| p.0[3] == 255) {
+        return rgba;
+    }
+
+    let fill = edge_color(&rgba).unwrap_or([255, 255, 255]);
+    for pixel in rgba.pixels_mut() {
+        let alpha = pixel.0[3] as u32;
+        if alpha == 255 {
+            continue;
+        }
+        if alpha == 0 {
+            pixel.0 = [fill[0], fill[1], fill[2], 255];
+            continue;
+        }
+        let inv = 255 - alpha;
+        for channel in 0..3 {
+            pixel.0[channel] =
+                ((pixel.0[channel] as u32 * alpha + fill[channel] as u32 * inv) / 255) as u8;
+        }
+        pixel.0[3] = 255;
+    }
+    rgba
+}
+
 fn crop_for_card(image: DynamicImage, focus_x: f32, focus_y: f32) -> DynamicImage {
     let (width, height) = image.dimensions();
     let (x, y, crop_width, crop_height) =
@@ -163,6 +299,7 @@ fn crop_bounds_for_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::RgbaImage;
 
     #[test]
     fn test_png_to_pdf_conversion() {
@@ -187,5 +324,36 @@ mod tests {
         assert!(left[2] < right[2]);
         assert_eq!(left[1], 0.0);
         assert_eq!(right[3], 1.0);
+    }
+
+    #[test]
+    fn trims_white_border() {
+        let mut img = RgbaImage::from_pixel(200, 120, Rgba([255, 255, 255, 255]));
+        for y in 10..110 {
+            for x in 10..190 {
+                img.put_pixel(x, y, Rgba([30, 90, 160, 255]));
+            }
+        }
+        let trimmed = trim_uniform_border(DynamicImage::ImageRgba8(img));
+        assert_eq!(trimmed.dimensions(), (180, 100));
+    }
+
+    #[test]
+    fn keeps_full_bleed_artwork_untouched() {
+        let img = RgbaImage::from_pixel(200, 120, Rgba([24, 26, 32, 255]));
+        let trimmed = trim_uniform_border(DynamicImage::ImageRgba8(img));
+        assert_eq!(trimmed.dimensions(), (200, 120));
+    }
+
+    #[test]
+    fn flatten_makes_transparency_opaque() {
+        let mut img = RgbaImage::from_pixel(20, 20, Rgba([0, 0, 0, 0]));
+        for y in 5..15 {
+            for x in 5..15 {
+                img.put_pixel(x, y, Rgba([200, 40, 40, 255]));
+            }
+        }
+        let flat = flatten_alpha_on_edge_color(&DynamicImage::ImageRgba8(img));
+        assert!(flat.pixels().all(|p| p.0[3] == 255));
     }
 }
